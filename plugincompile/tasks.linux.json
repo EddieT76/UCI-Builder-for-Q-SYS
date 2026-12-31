@@ -1,0 +1,42 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Q-SYS: bump version",
+      "type": "shell",
+      "command": "${workspaceFolder}/plugincompile/compile_plugin.sh",
+      "args": ["${input:verBump}"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    },
+    {
+      "label": "Q-SYS: compile plugin",
+      "type": "shell",
+      "command": "${workspaceFolder}/plugincompile/plugcc",
+      "args": ["${workspaceFolderBasename}", "${workspaceFolder}/plugin.lua", "--strict"],
+      "dependsOn": "Q-SYS: bump version",
+      "problemMatcher": {
+        "owner": "plugcc",
+        "pattern": { "regexp": "^plugcc: warning: (.*)$", "message": 1 }
+      }
+    },
+    {
+      "label": "Q-SYS: build and deploy to Designer",
+      "type": "shell",
+      "command": "${workspaceFolder}/plugincompile/copy_plugin.sh",
+      "args": ["${workspaceFolder}", "${workspaceFolderBasename}"],
+      "dependsOn": "Q-SYS: compile plugin",
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "verBump",
+      "type": "pickString",
+      "description": "Which BuildVersion number to bump?",
+      "options": ["ver_dev", "ver_fix", "ver_min", "ver_maj", "ver_none", "CANCEL"],
+      "default": "ver_dev"
+    }
+  ]
+}

@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""plugcc - Linux/macOS port of QSC's PLUGCC.exe (Q-SYS plugin compiler).
+
+Expands  --[[ #include "file.lua" ]]  and  --[[ #encode "file" ]]  directives in a
+plugin's entry file and writes <name>.qplug next to it. Behaviour (including the
+odd corners) follows PLUGCC 1.0.0.0 as decompiled, so the output is byte-identical
+to the Windows tool:
+
+  * includes are only recognised at the start of a line, indented by ONE tab or
+    any number of spaces; the indent is prefixed to every included line
+  * included lines are re-terminated with CRLF (Windows Environment.NewLine)
+  * the replacement text goes through .NET Match.Result(), so $1, $2, $&, $_, $$
+    etc. inside included files are substituted exactly like the original does
+  * missing / recursive includes become "ERROR - ..." text in the output
+  * #encode inserts the file's bytes as base64
+  * optional signing (needs QPLUG_Private_key.xml beside this script) appends an
+    RSA-SHA256 PKCS#1 v1.5 signature over the UTF-32LE text
+
+Usage (same positional arguments as PLUGCC.exe, so existing tasks keep working):
+  plugcc <PluginName> <path/to/plugin.lua> [sign] [verbose] [debug]
+or with flags:
+  plugcc <PluginName> <path/to/plugin.lua> [--sign] [--verbose] [-o OUT]
+
+No third-party dependencies. MIT licensed, like the original QSC plugin toolkit.
+"""
+import argparse
+import base64
+import hashlib
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+VERSION = "1.0.0"
+CRLF = "\r\n"
+
+# Python's re matches .NET semantics here: MULTILINE '^'/'$' break on '\n' only.
+INCLUDE_RE = re.compile(
+    r'^(\t| *)--\[\[\s*\#include \"([^\"]*)\"\s*\]\](\r?\n?|$)', re.I | re.M)
+ENCODE_RE = re.compile(r'--\[\[\s*\#encode \"([^\"]*)\"\s*\]\]', re.I | re.M)
+
+
+# ---------------------------------------------------------------- .NET emulation
+
+def net_read_all_text(path):
+    """File.ReadAllText: BOM-sniffing, default UTF-8 (invalid bytes -> U+FFFD)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    for bom, enc in ((b"\xef\xbb\xbf", "utf-8"), (b"\xff\xfe\x00\x00", "utf-32-le"),
+                     (b"\x00\x00\xfe\xff", "utf-32-be"), (b"\xff\xfe", "utf-16-le"),
+                     (b"\xfe\xff", "utf-16-be")):
+        if data.startswith(bom):
+            return data[len(bom):].decode(enc, errors="replace")
+    return data.decode("utf-8", errors="replace")
+
+
+def net_read_lines(text):
+    """StringReader.ReadLine loop: splits on CRLF, CR or LF; no trailing empty line."""
+    lines = re.split(r"\r\n|\r|\n", text)
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+_GROUP_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|\d+")
+
+
+def net_match_result(m, replacement):
+    """Match.Result(): expand .NET substitution tokens in `replacement`."""
+    s, out, i, n = m.string, [], 0, len(replacement)
+    groups = m.re.groups
+
+    def grp(k):
+        return (m.group(k) or "") if 0 <= k <= groups else None
+
+    while i < n:
+        c = replacement[i]
+        if c != "$" or i + 1 >= n:
+            out.append(c); i += 1; continue
+        d = replacement[i + 1]
+        if d == "$":
+            out.append("$"); i += 2
+        elif d == "&":
+            out.append(m.group(0)); i += 2
+        elif d == "`":
+            out.append(s[:m.start()]); i += 2
+        elif d == "'":
+            out.append(s[m.end():]); i += 2
+        elif d == "+":
+            last = ""
+            for k in range(groups, 0, -1):
+                if m.group(k) is not None:
+                    last = m.group(k); break
+            out.append(last); i += 2
+        elif d == "_":
+            out.append(s); i += 2
+        elif d.isdigit():
+            # .NET (non-ECMAScript) takes the WHOLE digit run as the group number;
+            # if no such group exists the "$" stays literal ("$10" with 3 groups).
+            j = i + 1
+            while j < n and replacement[j].isdigit():
+                j += 1
+            k = int(replacement[i + 1:j])
+            if grp(k) is not None:
+                out.append(grp(k)); i = j
+            else:
+                out.append("$"); i += 1
+        elif d == "{":
+            close = replacement.find("}", i + 2)
+            name = replacement[i + 2:close] if close != -1 else ""
+            if close != -1 and _GROUP_NAME.fullmatch(name) and name.isdigit() and grp(int(name)) is not None:
+                out.append(grp(int(name))); i = close + 1
+            else:
+                out.append("$"); i += 1   # unknown name: literal, like .NET
+        else:
+            out.append("$"); i += 1
+    return "".join(out)
+
+
+def net_path_combine(folder, rel):
+    rel = rel.replace("\\", "/")
+    if os.path.isabs(rel) or not folder:
+        return rel
+    return os.path.join(folder, rel)
+
+
+def resolve_existing(path):
+    """File.Exists, plus a case-insensitive fallback (Windows paths are case-blind)."""
+    if os.path.isfile(path):
+        return path
+    folder, name = os.path.split(path)
+    try:
+        for entry in os.listdir(folder or "."):
+            if entry.lower() == name.lower() and os.path.isfile(os.path.join(folder, entry)):
+                return os.path.join(folder, entry)
+    except OSError:
+        pass
+    return None
+
+
+# ---------------------------------------------------------------- compiler
+
+class Compiler:
+    def __init__(self, verbose=False, log=print):
+        self.verbose = verbose
+        self.log = log
+        self.problems = []   # same text PLUGCC embeds in the output; also reported on stderr
+
+    def problem(self, text):
+        self.problems.append(text)
+        print(f"plugcc: warning: {text}", file=sys.stderr)
+        return text
+
+    def parse_includes(self, code, folder, last_ws, recursive_path=""):
+        def repl(m):
+            indent = last_ws + m.group(1)
+            value = net_path_combine(folder, m.group(2))
+            found = resolve_existing(value)
+            if not found:
+                return net_match_result(m, self.problem("ERROR - NOT FOUND:: " + value))
+            value = found
+            if value in recursive_path:
+                return net_match_result(m, self.problem(f"ERROR - RECURSIVE INCLUDE: {recursive_path} >> {value}"))
+            sub = net_read_all_text(value)
+            self.log(f"Including {value}")
+            body = self.parse_includes(sub, folder, indent, f"{recursive_path} >> {value}")
+            if self.verbose:
+                body = f"{CRLF}--[[ BEGIN INCLUDE {value} ]]{CRLF}{body}{CRLF}--[[ END INCLUDE {value} ]]{CRLF}"
+            return net_match_result(m, "".join(indent + line + CRLF for line in net_read_lines(body)))
+        return INCLUDE_RE.sub(repl, code)
+
+    def file_base64(self, path):
+        try:
+            found = resolve_existing(path)
+            if not found:
+                return self.problem(f"File {path} does not exist")
+            with open(found, "rb") as f:
+                return base64.b64encode(f.read()).decode("ascii")
+        except OSError as e:
+            return self.problem(f"Could not read {path} because of {e.strerror or e}")
+
+    def parse_encodes(self, code, folder):
+        return ENCODE_RE.sub(
+            lambda m: net_match_result(m, self.file_base64(net_path_combine(folder, m.group(1)))), code)
+
+    def compile(self, entry):
+        folder = os.path.dirname(entry)
+        code = net_read_all_text(entry)
+        code = self.parse_includes(code, folder, "")
+        return self.parse_encodes(code, folder)
+
+
+# ---------------------------------------------------------------- signing
+
+def _b64int(el, tag):
+    node = el.find(tag)
+    if node is None or not (node.text or "").strip():
+        raise ValueError(f"{tag} missing from RSA key XML")
+    return int.from_bytes(base64.b64decode(node.text.strip()), "big")
+
+
+def sign_and_append(code, key_xml_path):
+    """RSACryptoServiceProvider.SignData(UTF32(code), SHA256, Pkcs1), 32-char base64 lines."""
+    root = ET.parse(key_xml_path).getroot()
+    n, d = _b64int(root, "Modulus"), _b64int(root, "D")
+    k = (n.bit_length() + 7) // 8
+    digest_info = bytes.fromhex("3031300d060960864801650304020105000420") + \
+        hashlib.sha256(code.encode("utf-32-le")).digest()
+    em = b"\x00\x01" + b"\xff" * (k - len(digest_info) - 3) + b"\x00" + digest_info
+    sig = pow(int.from_bytes(em, "big"), d, n).to_bytes(k, "big")
+    b64 = base64.b64encode(sig).decode("ascii")
+    print("Signing Plugin with QSC key...")
+    out = [code, "--[[--BEGIN CERTIFIED SIGNATURE-", CRLF]
+    out += [b64[i:i + 32] + CRLF for i in range(0, len(b64), 32)]
+    out.append("------END CERTIFIED SIGNATURE-]]" + CRLF)
+    return out[0] + "".join(out[1:])
+
+
+# ---------------------------------------------------------------- CLI
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in ("-V", "--version"):
+        print(f"plugcc {VERSION} (PLUGCC 1.0.0.0 compatible)"); return 0
+    ap = argparse.ArgumentParser(prog="plugcc", description=__doc__.split("\n\n")[0])
+    ap.add_argument("name", help="plugin name; output is <name>.qplug")
+    ap.add_argument("entry", help="entry Lua file, usually plugin.lua")
+    ap.add_argument("legacy", nargs="*", help=argparse.SUPPRESS)
+    ap.add_argument("--sign", action="store_true", help="sign with QPLUG_Private_key.xml")
+    ap.add_argument("--key", help="path to the RSA key XML (default: beside plugcc)")
+    ap.add_argument("--verbose", action="store_true", help="wrap includes in BEGIN/END comments")
+    ap.add_argument("--strict", action="store_true",
+                    help="exit 1 if any include/encode is missing or recursive (output still written)")
+    ap.add_argument("-o", "--output", help="output path (default: <entry dir>/<name>.qplug)")
+    a = ap.parse_args(argv)
+
+    # PLUGCC.exe's own (quirky) positional rules: args[2]=="sign" counts only with
+    # 4+ args, args[3]=="verbose" only with 5+. Reproduced so old tasks.json behave the same.
+    full = [a.name, a.entry] + a.legacy
+    sign = a.sign or (len(full) > 3 and full[2] == "sign")
+    verbose = a.verbose or (len(full) > 4 and full[3] == "verbose")
+
+    print("Starting Compile...")
+    if sign:
+        print("SignPlugin is true")
+    if verbose:
+        print("Output Verbose is true")
+    entry = a.entry.replace("\\", "/")
+    out = a.output or net_path_combine(os.path.dirname(entry), a.name + ".qplug")
+    print(entry)
+    compiler = Compiler(verbose=verbose)
+    try:
+        code = compiler.compile(entry)
+    except OSError as e:
+        print(f"plugcc: cannot read {entry}: {e.strerror or e}", file=sys.stderr)
+        return 1
+    print(f"Writing plugin: {out}")
+    if sign:
+        key = a.key or os.path.join(os.path.dirname(os.path.realpath(__file__)), "QPLUG_Private_key.xml")
+        if not os.path.isfile(key):
+            print(f"plugcc: signing needs {key} (QSC's private key is not distributed)", file=sys.stderr)
+            return 1
+        code = sign_and_append(code, key)
+    # File.WriteAllText: UTF-8 without BOM, no newline translation.
+    with open(out, "w", encoding="utf-8", newline="") as f:
+        f.write(code)
+    if compiler.problems:
+        print(f"plugcc: {len(compiler.problems)} problem(s) embedded in {out}", file=sys.stderr)
+        return 2 if a.strict else 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

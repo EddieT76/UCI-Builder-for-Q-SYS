@@ -186,6 +186,14 @@ The built-in server exposes these endpoints for the browser app:
 - Browser login is off by default. If the panel can be reached from outside a trusted network, turn on `REQUIRE_LOGIN` in the script, or restrict access at the network level.
 - The access token is stored on the Core in `WebServerToken.json`. Use a token with the minimum permissions you need.
 
+### Building from source on Linux / macOS
+
+`plugincompile/` also has Linux and macOS versions of the Windows build tools: `plugcc` for `PLUGCC.exe`, plus `compile_plugin.sh` and `copy_plugin.sh`. They produce byte-identical `.qplug` output. See [plugincompile/README-linux.md](plugincompile/README-linux.md).
+
+```bash
+plugincompile/plugcc UCI-Builder plugin.lua
+```
+
 ### License
 
 Released under the [MIT License](LICENSE).
@@ -384,6 +392,14 @@ Webアセットは、次の Code Name を持つ **Control Script v2 / Embedded C
 
 - ブラウザログインは既定でオフです。信頼できないネットワークからパネルに到達できる場合は、スクリプト内の `REQUIRE_LOGIN` をオンにするか、ネットワーク側でアクセスを制限してください。
 - アクセストークンはCore上の `WebServerToken.json` に保存されます。必要最小限の権限のトークンを使ってください。
+
+### Linux / macOS でのビルド
+
+`plugincompile/` には、Windows 用ビルドツールの Linux / macOS 版も含まれています(`PLUGCC.exe` に代わる `plugcc`、および `compile_plugin.sh`、`copy_plugin.sh`)。生成される `.qplug` は Windows 版とバイト単位で同一です。詳しくは [plugincompile/README-linux.md](plugincompile/README-linux.md) を参照してください。
+
+```bash
+plugincompile/plugcc UCI-Builder plugin.lua
+```
 
 ### ライセンス
 
